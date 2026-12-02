@@ -1,0 +1,129 @@
+
+name: Build and Push Custom Frappe Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout image-builder repository
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      # 2. Checkout frappe_docker
+      - name: Checkout frappe_docker
+        uses: actions/checkout@v4
+        with:
+          repository: frappe/frappe_docker
+          path: frappe_docker
+
+      # 3. Copy apps.json
+      - name: Copy apps.json into frappe_docker context
+        run: |
+          cp apps.json frappe_docker/apps.json
+
+      # 4. Inject separate PATs for private repositories
+      - name: Inject GitHub PATs
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          CMM_PAT: ${{ secrets.CMM }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          path = "frappe_docker/apps.json"
+
+          with open(path) as f:
+              apps = json.load(f)
+
+          credentials = {
+              "hisham733": os.environ["GH_PAT"],
+              "aldhaherisaleh7-sudo": os.environ["CMM_PAT"],
+          }
+
+          for app in apps:
+              url = app["url"]
+
+              if "github.com/" not in url:
+                  continue
+
+              repository = url.split("github.com/", 1)[1]
+              owner = repository.split("/", 1)[0]
+
+              if owner not in credentials:
+                  continue
+
+              token = credentials[owner]
+
+              if not token:
+                  sys.exit(f"Missing GitHub PAT for {owner}")
+
+              app["url"] = url.replace(
+                  "https://github.com/",
+                  f"https://{token}@github.com/",
+                  1
+              )
+
+          with open(path, "w") as f:
+              json.dump(apps, f, indent=2)
+
+          print("Private repository authentication configured.")
+          for app in apps:
+              print(f"Configured: {app['url'].split('@')[-1]}")
+          PY
+
+      # 5. Docker metadata
+      - name: Docker metadata (generate tags)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: hisham733/caf-hisham
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest
+            type=sha
+
+      # 6. Login Docker Hub
+      - name: Log in to Docker Hub
+        env:
+          DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+        run: |
+          echo "$DOCKER_PAT" | docker login -u hisham733 --password-stdin
+
+      # 7. Build image
+      - name: Build image
+        working-directory: frappe_docker
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          TAG_ARGS=()
+
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(--tag "$tag")
+          done <<< "$IMAGE_TAGS"
+
+          docker build \
+            --build-arg=FRAPPE_BRANCH=v15.88.0 \
+            --build-arg=CACHE_BUST="${{ github.sha }}" \
+            --secret=id=apps_json,src=apps.json \
+            "${TAG_ARGS[@]}" \
+            --file=images/layered/Containerfile .
+
+      # 8. Push all image tags
+      - name: Push image tags
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "$IMAGE_TAGS"
