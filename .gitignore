@@ -1,0 +1,7 @@
+# Environment variables
+.env
+
+# Local deployment scripts
+build_caf_image.sh
+caf-deploy-github-docker-image.sh
+update-custom-tag.sh
